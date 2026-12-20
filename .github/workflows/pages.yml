@@ -35,7 +35,7 @@ jobs:
           mkdir -p "$site" "$package_dir"
           npm install --prefix "$package_dir" --no-save --ignore-scripts swagger-ui-dist@5.35.1
           cp -R "$package_dir/node_modules/swagger-ui-dist/." "$site/"
-          cp index.html hub-api.yaml venue-api.yaml "$site/"
+          cp index.html venue.html hub-api.yaml venue-api.yaml "$site/"
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5

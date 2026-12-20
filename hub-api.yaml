@@ -3,16 +3,6 @@ info:
   title: Hub API
   version: 0.7.0
   description: |
-    Operator API of the central hub (architecture B, see docs/decisions/0001-chain-architecture.md).
-    Owns organizations, the venue registry, menus, campaigns and API keys, and offers the
-    cross-chain views. Reservation writes are relayed to the owning venue backend; when the
-    venue is unreachable the hub answers 503 (from Phase 1b on). Reservation reads come from
-    the hub's copy, pushed up by each venue (ADR 0012). Campaigns and the attribution reports
-    live at the hub only (ADR 0013).
-
-    Contract-first: every change is reviewed here before code is written
-    (docs/decisions/0003-openapi-contract-first.md).
-
     ## Authentication
     Every operation needs an API key sent as `Authorization: Bearer rk_<env>_<secret>`
     (docs/decisions/0008-api-keys.md). Keys belong to the platform, an organization or a venue.

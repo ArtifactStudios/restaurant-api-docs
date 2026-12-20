@@ -1,0 +1,1222 @@
+openapi: 3.0.3
+info:
+  title: Venue API
+  version: 0.6.0
+  description: |
+    API of the backend that runs inside one venue (architecture B, see
+    docs/decisions/0001-chain-architecture.md). The venue is the only authority for its
+    tables, availability and reservations, and the only component that talks to the fiscal
+    device on the venue's LAN. It is reached on the LAN; the hub reaches it only through the
+    venue's own outbound link (docs/decisions/0009-hub-venue-link.md).
+
+    ## Authentication
+    `Authorization: Bearer rk_<env>_<secret>` with a key **owned by this venue**. Keys are
+    issued and revoked at the hub; the venue checks them against its local copy, so they keep
+    working while the internet is down. Revocations reach the venue when the link is up.
+    `venue:link` keys are refused here (403).
+
+    ## Errors
+    RFC 9457 Problem Details (`application/problem+json`).
+
+    Contract-first (docs/decisions/0003-openapi-contract-first.md).
+servers:
+  - url: http://localhost:8081
+    description: Local Docker Compose
+security:
+  - bearerAuth: []
+tags:
+  - name: Public menu
+    description: Unauthenticated published menu and cached media (ADR 0015).
+  - name: Backend
+  - name: Availability
+    description: Bookable slots, from this venue's copy of the setup (ADR 0011).
+  - name: Reservations
+    description: Reservations; this venue is their only authority (ADR 0012).
+paths:
+  /api/v1/info:
+    get:
+      tags: [Backend]
+      operationId: getBackendInfo
+      summary: Information about this venue backend
+      description: Any valid key of this venue. The hub serves the same data, relayed, at GET /api/v1/venues/{venueId}/backend.
+      responses:
+        '200':
+          description: Backend information.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackendInfo'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key may not use this API (e.g. a venue:link key).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/venues/{venueId}/availability:
+    get:
+      tags: [Availability]
+      operationId: getAvailability
+      summary: Bookable slots of one date
+      description: |
+        Computed here from the setup received from the hub, so it works while the internet is
+        down (ADR 0011). Requires `reservations:read`; keys with `reservations:staff` are staff
+        callers, every other key is an online caller. The hub serves the same answer, relayed,
+        at the same path. `venueId` must be this venue's id (404 otherwise).
+      parameters:
+        - name: venueId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: date
+          in: query
+          required: true
+          description: The day, in the venue's time zone.
+          schema:
+            type: string
+            format: date
+        - name: partySize
+          in: query
+          required: true
+          schema:
+            type: integer
+            format: int32
+            minimum: 1
+            maximum: 1000
+      responses:
+        '200':
+          description: Bookable slots.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Availability'
+        '400':
+          description: Invalid parameters.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks `reservations:read`, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The setup or the booking settings have not been received from the hub yet.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/venues/{venueId}/reservations:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+    get:
+      tags: [Reservations]
+      operationId: listVenueReservations
+      summary: Reservations of the venue, by start time
+      description: |
+        Requires `reservations:read`. Keys with `reservations:staff` see every reservation;
+        other keys only those created by their own key (or a key it was rotated from).
+        On the venue API, `venueId` must be this venue's id (404 otherwise).
+      parameters:
+        - $ref: '#/components/parameters/ReservationFrom'
+        - $ref: '#/components/parameters/ReservationTo'
+        - $ref: '#/components/parameters/ReservationStatus'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: One page of reservations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReservationPage'
+        '400':
+          description: Invalid request (e.g. missing Idempotency-Key, bad phone number).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    post:
+      tags: [Reservations]
+      operationId: createReservation
+      summary: Book a table (starts PENDING)
+      description: |
+        Requires `reservations:write`. `startsAt` must be a bookable slot for this caller
+        (availability rules, ADR 0011); the venue picks the table: fewest spare seats, a single
+        table before a combination, then the lowest name. Staff (`reservations:staff`) may choose
+        `tableId` or `combinationId`. Online callers must send `privacyNoticeVersion` (422
+        otherwise). Optional `attribution` (campaign code and UTM values) and
+        `marketingConsentVersion` are stored with the reservation (ADR 0013). `Idempotency-Key` is required: the same key and request within 24 hours
+        returns the first answer again; the same key with another request is 422.
+        On the venue API, `venueId` must be this venue's id (404 otherwise). Works while the internet is down. The hub relays the same operation at the same path.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReservationCreate'
+      responses:
+        '201':
+          description: Reservation created (or the first answer, replayed).
+          headers:
+            Idempotent-Replayed:
+              description: '`true` when this is the stored answer of an earlier request with the same key.'
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '400':
+          description: Invalid request (e.g. missing Idempotency-Key, bad phone number).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Not possible now (slot taken or not offered, transition not allowed, setup missing).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Idempotency-Key reused with another request, or privacy notice missing for an online create.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/venues/{venueId}/reservations/{reservationId}:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+      - $ref: '#/components/parameters/ReservationId'
+    get:
+      tags: [Reservations]
+      operationId: getVenueReservation
+      summary: One reservation
+      description: |
+        Requires `reservations:read`; non-staff keys see only their own reservations (404 otherwise).
+        On the venue API, `venueId` must be this venue's id (404 otherwise).
+      responses:
+        '200':
+          description: The reservation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+    patch:
+      tags: [Reservations]
+      operationId: updateReservation
+      summary: Change a PENDING or CONFIRMED reservation (staff)
+      description: |
+        Requires `reservations:write` and `reservations:staff`. Absent fields stay unchanged; an
+        empty `notes` or `guest.email` removes it. A change of time, party size or seating places
+        the reservation again with the staff rules: on the given table or combination, or
+        automatically. The status does not change. On the venue API, `venueId` must be this venue's id (404 otherwise). Works while the internet is down. The hub relays the same operation at the same path.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReservationChanges'
+      responses:
+        '200':
+          description: The changed reservation.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '400':
+          description: Invalid request (e.g. missing Idempotency-Key, bad phone number).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Not possible now (slot taken or not offered, transition not allowed, setup missing).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/venues/{venueId}/reservations/{reservationId}/confirm:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+      - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags: [Reservations]
+      operationId: confirmReservation
+      summary: Confirm a PENDING reservation (staff)
+      description: |
+        Requires `reservations:write` and `reservations:staff`. 409 when the reservation is not in a state, or not at a time, that
+        allows it. On the venue API, `venueId` must be this venue's id (404 otherwise). Works while the internet is down. The hub relays the same operation at the same path.
+      responses:
+        '200':
+          description: The reservation after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Not possible now (slot taken or not offered, transition not allowed, setup missing).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/venues/{venueId}/reservations/{reservationId}/decline:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+      - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags: [Reservations]
+      operationId: declineReservation
+      summary: Decline a PENDING reservation (staff)
+      description: |
+        Requires `reservations:write` and `reservations:staff`. 409 when the reservation is not in a state, or not at a time, that
+        allows it. On the venue API, `venueId` must be this venue's id (404 otherwise). Works while the internet is down. The hub relays the same operation at the same path.
+      responses:
+        '200':
+          description: The reservation after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Not possible now (slot taken or not offered, transition not allowed, setup missing).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/venues/{venueId}/reservations/{reservationId}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+      - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags: [Reservations]
+      operationId: cancelReservation
+      summary: Cancel a PENDING or CONFIRMED reservation (staff until its end; online callers, own reservations, until its start)
+      description: |
+        Requires `reservations:write`; online callers (without `reservations:staff`) only for their own reservations. 409 when the reservation is not in a state, or not at a time, that
+        allows it. On the venue API, `venueId` must be this venue's id (404 otherwise). Works while the internet is down. The hub relays the same operation at the same path.
+      responses:
+        '200':
+          description: The reservation after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Not possible now (slot taken or not offered, transition not allowed, setup missing).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/venues/{venueId}/reservations/{reservationId}/seat:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+      - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags: [Reservations]
+      operationId: seatReservation
+      summary: Seat a CONFIRMED reservation (staff, from 00:00 of its service date until its end)
+      description: |
+        Requires `reservations:write` and `reservations:staff`. 409 when the reservation is not in a state, or not at a time, that
+        allows it. On the venue API, `venueId` must be this venue's id (404 otherwise). Works while the internet is down. The hub relays the same operation at the same path.
+      responses:
+        '200':
+          description: The reservation after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Not possible now (slot taken or not offered, transition not allowed, setup missing).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/venues/{venueId}/reservations/{reservationId}/complete:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+      - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags: [Reservations]
+      operationId: completeReservation
+      summary: Complete a SEATED reservation (staff)
+      description: |
+        Requires `reservations:write` and `reservations:staff`. 409 when the reservation is not in a state, or not at a time, that
+        allows it. On the venue API, `venueId` must be this venue's id (404 otherwise). Works while the internet is down. The hub relays the same operation at the same path.
+      responses:
+        '200':
+          description: The reservation after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Not possible now (slot taken or not offered, transition not allowed, setup missing).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/venues/{venueId}/reservations/{reservationId}/no-show:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+      - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags: [Reservations]
+      operationId: markReservationNoShow
+      summary: Mark a CONFIRMED reservation as no-show (staff, from its start)
+      description: |
+        Requires `reservations:write` and `reservations:staff`. 409 when the reservation is not in a state, or not at a time, that
+        allows it. On the venue API, `venueId` must be this venue's id (404 otherwise). Works while the internet is down. The hub relays the same operation at the same path.
+      responses:
+        '200':
+          description: The reservation after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Not possible now (slot taken or not offered, transition not allowed, setup missing).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/venues/{venueId}/reservations/{reservationId}/withdraw-marketing-consent:
+    parameters:
+      - $ref: '#/components/parameters/VenueId'
+      - $ref: '#/components/parameters/ReservationId'
+    post:
+      tags: [Reservations]
+      operationId: withdrawMarketingConsent
+      summary: Withdraw the marketing consent given with a reservation
+      description: |
+        Requires `reservations:write`; online callers (without `reservations:staff`) only for
+        their own reservations. Possible in any state and at any time (GDPR Art. 7(3)); sets
+        `marketingConsent.withdrawnAt` (ADR 0013). 409 when the reservation has no active
+        marketing consent (never given, already withdrawn, or erased with the guest data). On the venue API, `venueId` must be this venue's id (404 otherwise). Works while the internet is down. The hub relays the same operation at the same path.
+      responses:
+        '200':
+          description: The reservation after the change.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Reservation'
+        '401':
+          description: API key missing, unknown, expired or revoked.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: The key lacks a required scope, or may not use this API.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not this venue, or a reservation the key may not see.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Not possible now (slot taken or not offered, transition not allowed, setup missing).
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /public/menus/{slug}:
+    get:
+      tags: [Public menu]
+      operationId: getCachedPublicMenu
+      summary: Read the published venue menu cached locally
+      description: No API key required. Serves the last hub-published copy while the hub is offline.
+      security: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$', maxLength: 80 }
+        - name: lang
+          in: query
+          schema: { type: string, enum: [it, en], default: it }
+      responses:
+        '200':
+          description: Published menu data only.
+          headers:
+            Cache-Control: { schema: { type: string, example: 'public, max-age=300' } }
+          content:
+            application/json: { schema: { $ref: '#/components/schemas/PublishedMenu' } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /m/{slug}:
+    get:
+      tags: [Public menu]
+      operationId: getCachedPublicMenuPage
+      summary: Read accessible local HTML for the cached menu
+      security: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-z0-9]+(?:-[a-z0-9]+)*$', maxLength: 80 }
+        - name: lang
+          in: query
+          schema: { type: string, enum: [it, en], default: it }
+      responses:
+        '200':
+          description: Responsive WCAG 2.2 AA HTML.
+          content: { text/html: { schema: { type: string } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+  /public/menu-assets/{sha256}:
+    get:
+      tags: [Public menu]
+      operationId: getCachedPublicMenuPhoto
+      summary: Read a locally cached menu photo by content hash
+      security: []
+      parameters:
+        - name: sha256
+          in: path
+          required: true
+          schema: { type: string, pattern: '^[a-f0-9]{64}$' }
+      responses:
+        '200':
+          description: JPEG, PNG or WebP bytes.
+          content:
+            image/jpeg: { schema: { type: string, format: binary } }
+            image/png: { schema: { type: string, format: binary } }
+            image/webp: { schema: { type: string, format: binary } }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+
+components:
+  parameters:
+    VenueId:
+      name: venueId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque cursor from the previous page's nextCursor.
+      schema:
+        type: string
+        maxLength: 200
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        format: int32
+        minimum: 1
+        maximum: 200
+        default: 50
+    ReservationId:
+      name: reservationId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ReservationFrom:
+      name: from
+      in: query
+      required: false
+      description: First service date (inclusive), in the venue's time zone.
+      schema:
+        type: string
+        format: date
+    ReservationTo:
+      name: to
+      in: query
+      required: false
+      description: Last service date (inclusive).
+      schema:
+        type: string
+        format: date
+    ReservationStatus:
+      name: status
+      in: query
+      required: false
+      description: Only these states (repeat the parameter for several).
+      style: form
+      explode: true
+      schema:
+        type: array
+        maxItems: 7
+        items:
+          $ref: '#/components/schemas/ReservationStatusFilter'
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        Unique per create attempt, reused only to retry it (draft-ietf-httpapi-idempotency-key-header).
+        1–255 printable ASCII characters; a quoted string (`"..."`) is accepted too.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 257
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: rk_<env>_<secret>
+  schemas:
+    MenuLocalizedText:
+      type: object
+      additionalProperties: false
+      required: [it]
+      properties:
+        it: { type: string, minLength: 1, maxLength: 1000 }
+        en: { type: string, minLength: 1, maxLength: 1000, description: Missing English text is rendered in Italian. }
+    MenuSection:
+      type: object
+      additionalProperties: false
+      required: [key, name, items]
+      properties:
+        key: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,59}$' }
+        name: { $ref: '#/components/schemas/MenuLocalizedText' }
+        items:
+          type: array
+          maxItems: 200
+          items: { $ref: '#/components/schemas/MenuItem' }
+    MenuItem:
+      type: object
+      additionalProperties: false
+      required: [key, name, priceCents, inStock]
+      properties:
+        key: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,59}$' }
+        name: { $ref: '#/components/schemas/MenuLocalizedText' }
+        description: { $ref: '#/components/schemas/MenuLocalizedText' }
+        priceCents: { type: integer, minimum: 0, maximum: 99999999, description: EUR cents; displayed inclusive of VAT. }
+        inStock: { type: boolean }
+        photoSha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+        allergens:
+          type: array
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/MenuAllergen' }
+        mayContain: { $ref: '#/components/schemas/MenuLocalizedText' }
+        dietaryLabels:
+          type: array
+          uniqueItems: true
+          items: { type: string, x-extensible-enum: [VEGETARIAN, VEGAN] }
+        availablePeriodNames:
+          type: array
+          uniqueItems: true
+          items: { type: string, minLength: 1, maxLength: 60 }
+        optionGroups:
+          type: array
+          maxItems: 20
+          items: { $ref: '#/components/schemas/MenuOptionGroup' }
+    MenuOptionGroup:
+      type: object
+      additionalProperties: false
+      required: [name, selection, minSelections, maxSelections, options]
+      properties:
+        name: { $ref: '#/components/schemas/MenuLocalizedText' }
+        selection: { type: string, enum: [SINGLE, MULTIPLE] }
+        minSelections: { type: integer, minimum: 0, maximum: 20 }
+        maxSelections: { type: integer, minimum: 1, maximum: 20 }
+        options:
+          type: array
+          minItems: 1
+          maxItems: 20
+          items: { $ref: '#/components/schemas/MenuOption' }
+    MenuOption:
+      type: object
+      additionalProperties: false
+      required: [key, name, priceDeltaCents]
+      properties:
+        key: { type: string, pattern: '^[a-z0-9][a-z0-9-]{0,59}$' }
+        name: { $ref: '#/components/schemas/MenuLocalizedText' }
+        priceDeltaCents: { type: integer, minimum: -99999999, maximum: 99999999 }
+    MenuAllergen:
+      type: string
+      description: The 14 substance categories in Regulation (EU) 1169/2011 Annex II.
+      x-extensible-enum: [GLUTEN_CEREALS, CRUSTACEANS, EGGS, FISH, PEANUTS, SOYBEANS, MILK, NUTS, CELERY, MUSTARD, SESAME, SULPHUR_DIOXIDE_SULPHITES, LUPIN, MOLLUSCS]
+    PublishedMenu:
+      type: object
+      additionalProperties: false
+      required: [slug, venueName, title, version, currency, pricesIncludeVat, sections, publishedAt]
+      properties:
+        slug: { type: string }
+        venueName: { $ref: '#/components/schemas/MenuLocalizedText' }
+        title: { $ref: '#/components/schemas/MenuLocalizedText' }
+        introduction: { $ref: '#/components/schemas/MenuLocalizedText' }
+        brandColor: { type: string }
+        version: { type: integer, format: int64 }
+        currency: { type: string, enum: [EUR] }
+        pricesIncludeVat: { type: boolean, enum: [true] }
+        sections:
+          type: array
+          items: { $ref: '#/components/schemas/MenuSection' }
+        publishedAt: { type: string, format: date-time }
+        availableNow: { type: boolean, readOnly: true, description: Computed from venue service periods at request time. }
+    Problem:
+      description: RFC 9457 Problem Details.
+      type: object
+      properties:
+        type:
+          type: string
+          format: uri
+          default: about:blank
+        title:
+          type: string
+        status:
+          type: integer
+          format: int32
+        detail:
+          type: string
+        instance:
+          type: string
+          format: uri
+    BackendInfo:
+      type: object
+      required: [appVersion, startedAt, venueTime, keyCacheVersion]
+      properties:
+        appVersion:
+          type: string
+        startedAt:
+          type: string
+          format: date-time
+        venueTime:
+          description: This machine's clock, to spot drift.
+          type: string
+          format: date-time
+        keyCacheVersion:
+          description: Last applied version of the key cache stream from the hub.
+          type: integer
+          format: int64
+    Availability:
+      type: object
+      required: [venueId, date, partySize, timezone, slots]
+      properties:
+        venueId:
+          type: string
+          format: uuid
+        date:
+          type: string
+          format: date
+        partySize:
+          type: integer
+          format: int32
+        timezone:
+          type: string
+          example: Europe/Rome
+        slots:
+          description: Bookable start times, in order. Times carry the venue's UTC offset at that moment.
+          type: array
+          items:
+            $ref: '#/components/schemas/AvailabilitySlot'
+        unavailableReason:
+          description: |
+            Present only when `slots` is empty. Extensible (ADR 0010); known values:
+            PARTY_SIZE, CLOSED, OUTSIDE_BOOKING_WINDOW, NO_AVAILABILITY.
+          type: string
+          x-extensible-enum: [PARTY_SIZE, CLOSED, OUTSIDE_BOOKING_WINDOW, NO_AVAILABILITY]
+    ReservationStatusFilter:
+      description: A reservation state to filter on (strict, ADR 0010).
+      type: string
+      enum: [PENDING, CONFIRMED, DECLINED, CANCELLED, SEATED, COMPLETED, NO_SHOW]
+    GuestInput:
+      type: object
+      required: [name, phone]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        phone:
+          description: E.164, e.g. +390212345678.
+          type: string
+          pattern: '^\+[1-9][0-9]{6,14}$'
+        email:
+          type: string
+          format: email
+          maxLength: 254
+    ReservationCreate:
+      type: object
+      required: [startsAt, partySize, guest]
+      properties:
+        startsAt:
+          description: A slot start from the availability answer (any UTC offset).
+          type: string
+          format: date-time
+        partySize:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 1000
+        guest:
+          $ref: '#/components/schemas/GuestInput'
+        notes:
+          description: |
+            Free text for staff, max 500 characters. Store only what the booking needs: allergies
+            are health data (GDPR Art. 9).
+          type: string
+          maxLength: 500
+        privacyNoticeVersion:
+          description: Version of the privacy notice the guest accepted. Required for online callers.
+          type: string
+          minLength: 1
+          maxLength: 40
+        marketingConsentVersion:
+          description: |
+            Version of the marketing consent text the guest accepted, separate from the privacy
+            notice (ADR 0013). Optional; send it only when the guest actively agreed. The venue
+            records the time. No messages are sent by the platform.
+          type: string
+          minLength: 1
+          maxLength: 40
+        attribution:
+          $ref: '#/components/schemas/ReservationAttribution'
+        tableId:
+          description: Staff only. A table that fits the party and is free in that slot.
+          type: string
+          format: uuid
+        combinationId:
+          description: Staff only. A predefined combination that fits the party and is free.
+          type: string
+          format: uuid
+    GuestChanges:
+      type: object
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 120
+        phone:
+          type: string
+          pattern: '^\+[1-9][0-9]{6,14}$'
+        email:
+          description: Empty string removes it.
+          type: string
+          maxLength: 254
+    ReservationChanges:
+      type: object
+      properties:
+        startsAt:
+          type: string
+          format: date-time
+        partySize:
+          type: integer
+          format: int32
+          minimum: 1
+          maximum: 1000
+        guest:
+          $ref: '#/components/schemas/GuestChanges'
+        notes:
+          description: Empty string removes them.
+          type: string
+          maxLength: 500
+        tableId:
+          type: string
+          format: uuid
+        combinationId:
+          type: string
+          format: uuid
+    Guest:
+      description: Absent from a reservation once anonymised, 12 months after its service date (ADR 0012).
+      type: object
+      required: [name, phone]
+      properties:
+        name:
+          type: string
+        phone:
+          type: string
+        email:
+          type: string
+    Seating:
+      type: object
+      required: [kind, id, name, tableIds]
+      properties:
+        kind:
+          description: Extensible (ADR 0010); known values TABLE, COMBINATION.
+          type: string
+          x-extensible-enum: [TABLE, COMBINATION]
+        id:
+          type: string
+          format: uuid
+        name:
+          description: Name of the table or combination when it was assigned.
+          type: string
+        tableIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+    PrivacyNotice:
+      type: object
+      required: [version, acceptedAt]
+      properties:
+        version:
+          type: string
+        acceptedAt:
+          type: string
+          format: date-time
+    ReservationAttribution:
+      description: |
+        Campaign data sent with the booking (ADR 0013), stored as sent and never changed
+        afterwards. `campaignCode` is matched to the organization's campaigns at the hub,
+        ignoring case; an unknown or inactive code is kept and reported as unmatched, never
+        refused. `utm*` are the values of the booking link's `utm_*` parameters (case is kept).
+        `utmTerm` and `utmContent` are removed with the guest data, 12 months after the service
+        date; the other fields stay for the counts.
+      type: object
+      properties:
+        campaignCode:
+          type: string
+          minLength: 1
+          maxLength: 100
+        utmSource:
+          type: string
+          minLength: 1
+          maxLength: 100
+        utmMedium:
+          type: string
+          minLength: 1
+          maxLength: 100
+        utmCampaign:
+          type: string
+          minLength: 1
+          maxLength: 100
+        utmTerm:
+          type: string
+          minLength: 1
+          maxLength: 100
+        utmContent:
+          type: string
+          minLength: 1
+          maxLength: 100
+    MarketingConsent:
+      description: |
+        Marketing consent given with this booking (ADR 0013). `withdrawnAt` is set once it is
+        withdrawn. Removed with the guest data, 12 months after the service date.
+      type: object
+      required: [version, acceptedAt]
+      properties:
+        version:
+          type: string
+        acceptedAt:
+          type: string
+          format: date-time
+        withdrawnAt:
+          type: string
+          format: date-time
+    Reservation:
+      type: object
+      required: [id, venueId, revision, status, startsAt, endsAt, serviceDate, partySize, seating, channel,
+                 createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        venueId:
+          type: string
+          format: uuid
+        revision:
+          description: Grows by 1 with every change.
+          type: integer
+          format: int64
+        status:
+          description: |
+            Extensible (ADR 0010); known values PENDING, CONFIRMED, DECLINED, CANCELLED, SEATED,
+            COMPLETED, NO_SHOW.
+          type: string
+          x-extensible-enum: [PENDING, CONFIRMED, DECLINED, CANCELLED, SEATED, COMPLETED, NO_SHOW]
+        startsAt:
+          description: With the venue's UTC offset at that moment.
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time
+        serviceDate:
+          description: The day the service period started (slots after midnight belong to it).
+          type: string
+          format: date
+        servicePeriod:
+          type: string
+        partySize:
+          type: integer
+          format: int32
+        seating:
+          $ref: '#/components/schemas/Seating'
+        guest:
+          $ref: '#/components/schemas/Guest'
+        notes:
+          type: string
+        privacyNotice:
+          $ref: '#/components/schemas/PrivacyNotice'
+        attribution:
+          $ref: '#/components/schemas/ReservationAttribution'
+        marketingConsent:
+          $ref: '#/components/schemas/MarketingConsent'
+        channel:
+          description: Extensible (ADR 0010); known values STAFF, ONLINE.
+          type: string
+          x-extensible-enum: [STAFF, ONLINE]
+        createdByKeyId:
+          type: string
+          format: uuid
+        changedByKeyId:
+          description: Key of the last change.
+          type: string
+          format: uuid
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        confirmedAt:
+          type: string
+          format: date-time
+        declinedAt:
+          type: string
+          format: date-time
+        cancelledAt:
+          type: string
+          format: date-time
+        seatedAt:
+          type: string
+          format: date-time
+        completedAt:
+          type: string
+          format: date-time
+        noShowAt:
+          type: string
+          format: date-time
+        anonymizedAt:
+          type: string
+          format: date-time
+    ReservationPage:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Reservation'
+        nextCursor:
+          type: string
+    AvailabilitySlot:
+      type: object
+      required: [startsAt, endsAt]
+      properties:
+        startsAt:
+          type: string
+          format: date-time
+        endsAt:
+          type: string
+          format: date-time

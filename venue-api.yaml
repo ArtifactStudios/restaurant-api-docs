@@ -3,12 +3,6 @@ info:
   title: Venue API
   version: 0.6.0
   description: |
-    API of the backend that runs inside one venue (architecture B, see
-    docs/decisions/0001-chain-architecture.md). The venue is the only authority for its
-    tables, availability and reservations, and the only component that talks to the fiscal
-    device on the venue's LAN. It is reached on the LAN; the hub reaches it only through the
-    venue's own outbound link (docs/decisions/0009-hub-venue-link.md).
-
     ## Authentication
     `Authorization: Bearer rk_<env>_<secret>` with a key **owned by this venue**. Keys are
     issued and revoked at the hub; the venue checks them against its local copy, so they keep
